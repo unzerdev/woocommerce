@@ -349,11 +349,22 @@ class OrderService {
 		$order          = wc_get_order( $orderId );
 		$unzer          = $paymentService->getUnzerManagerForOrder( $order );
 		$payment        = $unzer->fetchPayment( $paymentId );
+		$this->syncPaymentRefunds( $payment, $order );
+	}
+
+	public function syncPaymentRefunds( Payment $payment, WC_Order $order, ?WebhookOrderLock $lock = null ) {
+		$orderId = $order->get_id();
 		if ( $payment->getCancellations() ) {
 
 			$registeredRefunds = $order->get_refunds();
 			/** @var Cancellation $unzerRefund */
 			foreach ( $payment->getCancellations() as $unzerRefund ) {
+				if ( ! $unzerRefund->isSuccess() || $unzerRefund->getAmount() <= 0 ) {
+					continue;
+				}
+				if ( $lock ) {
+					$lock->renew();
+				}
 				$refundMatchingId = self::getUnzerCancellationId( $unzerRefund );
 				$this->logger->debug( 'unzer refund data', array( $unzerRefund->getId() ) );
 				$unzerRefundAmount = $unzerRefund->getAmount();

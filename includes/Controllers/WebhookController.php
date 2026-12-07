@@ -2,14 +2,18 @@
 
 namespace UnzerPayments\Controllers;
 
+use UnzerPayments\Gateways\AbstractGateway;
 use UnzerPayments\Gateways\OpenBanking;
 use UnzerPayments\Gateways\Prepayment;
 use UnzerPayments\Main;
 use UnzerPayments\Services\DashboardService;
 use UnzerPayments\Services\LogService;
 use UnzerPayments\Services\OrderService;
+use UnzerPayments\Services\PaymentService;
+use UnzerPayments\Services\WebhookOrderLock;
 use UnzerPayments\Util;
 use UnzerSDK\Constants\WebhookEvents;
+use UnzerSDK\Resources\Payment;
 
 class WebhookController {
 
@@ -41,14 +45,9 @@ class WebhookController {
 	public function receiveWebhook() {
 		$data = json_decode( file_get_contents( 'php://input' ), true );
 
-		if ( empty( $data ) ) {
-			$this->logger->debug( 'empty webhook' );
-			status_header( 404 );
-			wp_die();
-		}
-
-		foreach ( $data as $key => $value ) {
-			$data[ $key ] = is_string( $value ) ? wp_kses_post( $value ) : '__array__';
+		if ( ! is_array( $data ) || ! isset( $data['event'] ) || ! is_string( $data['event'] ) ) {
+			status_header( 400 );
+			$this->renderJson( array( 'success' => false ) );
 		}
 
 		if ( ! in_array( $data['event'], self::REGISTERED_EVENTS, true ) ) {
@@ -60,51 +59,96 @@ class WebhookController {
 			);
 		}
 
-		// TODO: evaluate if we have better options to prevent the race condition
-		// problem here: there is a cache on the order object, so once we create it here, the status change is applied twice with duplicate order notes
-		sleep( 2 );
-
-		$this->logger->debug( 'webhook received', array( 'data' => $data ) );
-		if ( empty( $data['paymentId'] ) ) {
-			$this->logger->warning( 'no payment id in webhook event', array( 'webhook_data' => $data ) );
-			return;
+		if ( empty( $data['paymentId'] ) || ! is_string( $data['paymentId'] ) ) {
+			status_header( 400 );
+			$this->renderJson( array( 'success' => false ) );
 		}
+
+		// Allow checkout to finish persisting the payment ID before the first lookup.
+		sleep( 2 );
 
 		$orderId = $this->orderService->getOrderIdFromPaymentId( $data['paymentId'] );
 		if ( empty( $orderId ) ) {
-			$this->logger->warning( 'no order id for payment id in webhook event', array( 'webhook_data' => $data ) );
+			$this->logger->warning( 'no order id for payment id in webhook event', array( 'event' => $data['event'] ) );
 			return;
 		}
 
-		$eventHash = 'unzer_event_' . md5( $data['paymentId'] . '|' . $data['event'] );
-		if ( get_transient( $eventHash ) ) {
-			$this->logger->debug(
-				'event already processed',
-				array(
-					'event'     => $data['event'],
-					'paymentId' => $data['paymentId'],
-				)
-			);
-			return;
+		// Serialize callbacks for this order, including refund creation and duplicate deliveries.
+		$lock = new WebhookOrderLock( $orderId );
+		if ( ! $lock->acquire() ) {
+			header( 'Retry-After: 10' );
+			status_header( 503 );
+			$this->renderJson( array( 'success' => false ) );
 		}
-		set_transient( $eventHash, true, 5 );
 
-		switch ( $data['event'] ) {
+		try {
+			$success = $this->reconcileEvent( $data['event'], $data['paymentId'], $orderId, $lock );
+		} catch ( \Throwable $e ) {
+			$this->logger->warning( 'Webhook reconciliation failed', array( 'orderId' => $orderId ) );
+			status_header( 503 );
+			$success = false;
+		} finally {
+			$lock->release();
+		}
+
+		$this->renderJson( array( 'success' => $success ) );
+	}
+
+	private function reconcileEvent( $event, $requestedPaymentId, $orderId, WebhookOrderLock $lock ): bool {
+		$order = wc_get_order( $orderId );
+		if ( ! $order instanceof \WC_Order || ! AbstractGateway::isUnzerPaymentMethod( $order->get_payment_method() ) ) {
+			return false;
+		}
+
+		$paymentId = $order->get_meta( Main::ORDER_META_KEY_PAYMENT_ID, true );
+		if ( $paymentId !== $requestedPaymentId ) {
+			return false;
+		}
+
+		// Only the locally stored ID goes to the merchant API. Never follow a webhook URL.
+		$unzer   = ( new PaymentService() )->getUnzerManagerForOrder( $order );
+		$payment = $unzer->fetchPayment( $paymentId );
+		if ( $payment->getId() !== $paymentId || ! $this->matchesOrder( $payment, $order ) ) {
+			$this->logger->warning( 'Webhook payment does not match order', array( 'orderId' => $orderId ) );
+			return false;
+		}
+
+		$amount     = $payment->getAmount();
+		$orderTotal = (float) $order->get_total();
+		$fullAmount = $orderTotal > 0 && $amount->getTotal() === $orderTotal && $amount->getCanceled() === 0.0;
+
+		switch ( $event ) {
 			case WebhookEvents::CHARGE_CANCELED:
 			case WebhookEvents::AUTHORIZE_CANCELED:
-				$this->handleCancel( $data['paymentId'], $orderId );
+				$this->orderService->syncPaymentRefunds( $payment, $order, $lock );
 				break;
 			case WebhookEvents::AUTHORIZE_SUCCEEDED:
-				$this->handleAuthorizeSucceeded( $data['paymentId'], $orderId );
+				$authorization = $payment->getAuthorization();
+				if ( $payment->isPending() && $authorization && $authorization->isSuccess()
+					&& $fullAmount && $amount->getCharged() === 0.0
+					&& $authorization->getAmount() === $orderTotal ) {
+					$lock->renew();
+					$this->handleAuthorizeSucceeded( $paymentId, $orderId );
+				}
 				break;
 			case WebhookEvents::CHARGE_SUCCEEDED:
-				$this->handleChargeSucceeded( $data['paymentId'], $orderId );
+				if ( $payment->isCompleted() && $fullAmount
+					&& $amount->getCharged() === $orderTotal
+					&& $order->get_meta( '_unzer_webhook_captured_payment' ) !== $paymentId ) {
+					$lock->renew();
+					$this->handleChargeSucceeded( $paymentId, $order );
+				}
 				break;
 			case WebhookEvents::PAYMENT_CHARGEBACK:
-				$this->handleChargeback( $data['paymentId'], $orderId );
+				if ( $payment->isChargeBack() && $order->get_meta( '_unzer_webhook_chargeback_payment' ) !== $paymentId ) {
+					$lock->renew();
+					$this->handleChargeback( $paymentId, $orderId );
+					$order->update_meta_data( '_unzer_webhook_chargeback_payment', $paymentId );
+					$order->save_meta_data();
+				}
 				break;
 		}
-		$this->renderJson( array( 'success' => true ) );
+		return true;
 	}
 
 	protected function renderJson( array $data ) {
@@ -142,15 +186,14 @@ class WebhookController {
 		( new DashboardService() )->addError( 'chargeback', array( $orderId ) );
 	}
 
-	private function handleCancel( $paymentId, $orderId ) {
-		$this->logger->debug(
-			'webhook handleCancel',
-			array(
-				'paymentId' => $paymentId,
-				'orderId'   => $orderId,
-			)
-		);
-		$this->orderService->updateRefunds( $paymentId, $orderId );
+	private function matchesOrder( Payment $payment, \WC_Order $order ): bool {
+		$remoteOrderId = $payment->getOrderId();
+		if ( empty( $remoteOrderId ) ) {
+			$initial       = $payment->getInitialTransaction();
+			$remoteOrderId = $initial ? $initial->getOrderId() : null;
+		}
+		return (string) $remoteOrderId === (string) $order->get_id()
+			&& $payment->getAmount()->getCurrency() === $order->get_currency();
 	}
 
 	private function handleAuthorizeSucceeded( $paymentId, $orderId ) {
@@ -167,17 +210,18 @@ class WebhookController {
 		}
 	}
 
-	private function handleChargeSucceeded( $paymentId, $orderId ) {
+	private function handleChargeSucceeded( $paymentId, $order ) {
 		$this->logger->debug(
 			'webhook handleChargeSucceeded',
 			array(
 				'paymentId' => $paymentId,
-				'orderId'   => $orderId,
+				'orderId'   => $order->get_id(),
 			)
 		);
-		$order           = wc_get_order( $orderId );
-		$previous_status = $order->get_status();
-		$order->payment_complete( $paymentId );
+		if ( ! $order->payment_complete( $paymentId ) ) {
+			throw new \RuntimeException( 'Unable to complete payment' );
+		}
+		$order->update_meta_data( '_unzer_webhook_captured_payment', $paymentId );
 		$order->set_transaction_id( $paymentId );
 		if ( get_option( 'unzer_captured_order_status' ) ) {
 			$update_order_status = true;

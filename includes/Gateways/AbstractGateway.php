@@ -55,6 +55,11 @@ abstract class AbstractGateway extends WC_Payment_Gateway {
 			'id'    => true,
 			'class' => true,
 		),
+		'unzer-sepa-mandate'          => array(
+			'id'        => true,
+			'class'     => true,
+			'recurring' => true,
+		),
 		'unzer-paylater-direct-debit' => array(
 			'id'    => true,
 			'class' => true,

@@ -238,7 +238,12 @@ class PaymentService {
 				)
 			);
 			$order->add_order_note( 'authorization/charge with ' . $order->get_payment_method() . ' failed: ' . $e->getMessage() );
-			throw $e;
+
+            $clientMessage = $e instanceof UnzerApiException ? $e->getClientMessage() : '';
+			if ( empty( $clientMessage ) ) {
+				$clientMessage = __( 'An error occurred while processing your payment. Please try another payment method.', 'unzer-payments' );
+			}
+			throw new Exception( esc_html( $clientMessage ), (int) $e->getCode(), $e );
 		}
 		return $transactionObject;
 	}
