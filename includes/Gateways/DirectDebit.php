@@ -76,7 +76,22 @@ In case of refusal or rejection of direct debit payment I instruct my bank irrev
                 </unzer-payment>
             </template>     
         ';
-		echo wp_kses( $this->renderSavedInstrumentsSelection( $form ), $this->get_allowed_html_tags() );
+		$html = $this->renderSavedInstrumentsSelection( $form );
+		if ( $this->isSaveInstruments() && ! empty( $this->getSavedPaymentInstruments() ) ) {
+			$html .= $this->getStoredMandateTemplate();
+		}
+		echo wp_kses( $html, $this->get_allowed_html_tags() );
+	}
+
+	protected function getStoredMandateTemplate(): string {
+		return '
+            <div class="unzer-sepa-stored-mandate-container"></div>
+            <template class="unzer-sepa-stored-mandate-template">
+                <unzer-payment publicKey="' . esc_attr( $this->get_public_key() ) . '" locale="' . esc_attr( get_locale() ) . '">
+                    <unzer-sepa-mandate recurring="false"></unzer-sepa-mandate>
+                </unzer-payment>
+            </template>
+        ';
 	}
 
 	public function get_form_fields() {

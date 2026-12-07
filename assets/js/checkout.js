@@ -77,6 +77,18 @@ const UnzerManager = {
 					}
 				}
 			);
+			// mandate text for a stored SEPA type, only while one is selected
+			const mandateContainer = document.querySelector( '.unzer-sepa-stored-mandate-container' );
+			const mandateTemplate  = document.querySelector( '.unzer-sepa-stored-mandate-template' );
+			if (mandateContainer && mandateTemplate) {
+				const stored     = document.querySelector( '[name="unzer_direct_debit_payment_instrument"]:checked' );
+				const showStored = UnzerManager.getSelectedPaymentMethod() === 'unzer_direct_debit' && stored && stored.value;
+				if (showStored && ! mandateContainer.firstChild) {
+					mandateContainer.innerHTML = mandateTemplate.innerHTML;
+				} else if ( ! showStored && mandateContainer.firstChild) {
+					mandateContainer.innerHTML = '';
+				}
+			}
 		}
 		updateFunction();
 		const allRadios      = document.querySelectorAll( '.unzer-payment-instrument-radio' );
